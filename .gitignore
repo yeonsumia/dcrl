@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Experiment outputs / checkpoints / logs
+exp/
+eval_results/
+wandb/
+logs/
+*.pkl
+params_*.pkl
+*.npz
+*.gz
+
+# Generated figures
+*.pdf
+*.png
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

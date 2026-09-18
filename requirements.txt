@@ -1,0 +1,14 @@
+ogbench==1.2.0  # PyPI OGBench. Replace with `pip install -e .` to use a local checkout.
+jax[cuda12] >= 0.4.26
+flax >= 0.8.4
+distrax >= 0.1.5
+optax
+ml_collections
+gymnasium == 0.29.1  # pinned by ogbench 1.2.0; newer gymnasium also works
+numpy
+matplotlib
+moviepy
+wandb
+tqdm
+opencv-python  # cv2, pixel CALVIN rendering
+Pillow         # PIL, pixel CALVIN rendering
