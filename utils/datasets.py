@@ -1387,3 +1387,187 @@ class ConquerTRLDataset(GCDataset):
 
         self._maybe_augment_images(batch, evaluation=evaluation)
         return batch
+
+
+class NStepTRLDataset(GCDataset):
+    """GCDataset extension for n-step TRL with optional curriculum learning.
+
+    Phase k trains on pairs (i, j) with |j-i| ≤ n·2^k.  When the primary
+    midpoint offset or the second-factor offset exceeds the previous phase's
+    d_max = n·2^(k-1), the transitive target is split at sub-midpoints
+    p = (i+k)//2  and  q = (k+j)//2, ensuring both sub-factors stay within
+    the previously trained range.
+
+    Always-present extra batch fields:
+      chunk_actions               : (B, n*action_dim) — n actions from s_i
+      midpoint_chunk_actions      : (B, n*action_dim) — n actions from s_k
+      left_midpoint_observations  : obs at p = (i+k)//2
+      left_midpoint_chunk_actions : n actions from p
+      left_midpoint_goals         : oracle_rep at p (or obs if no oracle_reps)
+      right_midpoint_observations : obs at q = (k+j)//2
+      right_midpoint_chunk_actions: n actions from q
+      right_midpoint_goals        : oracle_rep at q
+      left_midpoint_offsets       : p - i  (float32)
+      right_midpoint_offsets      : q - k  (float32)
+      phase_prev_max              : n·2^(k-1); inf when curriculum disabled
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self._sample_count = 0
+
+    def _d_max(self):
+        """Current max pair distance based on curriculum phase (None = disabled)."""
+        T = self.config["dataset"].get("curriculum_T", 0)
+        if T <= 0:
+            return None
+        n = self.config["chunk_size"]
+        phase = self._sample_count // T
+        return n * (2 ** int(phase))
+
+    def sample(self, batch_size, idxs=None, evaluation=False):
+        self._sample_count += 1
+        if idxs is None:
+            idxs = self.dataset.get_random_idxs(batch_size)
+
+        batch = super().sample(batch_size, idxs=idxs, evaluation=evaluation)
+
+        n = self.config["chunk_size"]
+        d_max = self._d_max()
+        final_state_idxs = self.terminal_locs[np.searchsorted(self.terminal_locs, idxs)]
+        chunk_offsets = np.arange(n)
+
+        if d_max is not None:
+            is_on_traj = batch["is_on_traj"].astype(bool)
+
+            # Cap j to d_max for on-trajectory goals; leave off-traj goals as-is.
+            uncapped_j_offset = batch["value_offsets"].astype(int)
+            capped_j_offset = np.minimum(uncapped_j_offset, d_max)
+            j_idxs_traj = np.minimum(idxs + capped_j_offset, final_state_idxs)
+            j_idxs = np.where(is_on_traj, j_idxs_traj, idxs + uncapped_j_offset)
+            j_offset = np.maximum(j_idxs - idxs, 0)
+
+            # Resample midpoint k uniformly in [i, j) for on-traj goals.
+            safe_high = np.maximum(j_idxs_traj, idxs + 1)
+            k_idxs_on = np.random.randint(idxs, safe_high)
+            k_idxs = np.where(
+                is_on_traj, k_idxs_on, idxs + batch["value_midpoint_offsets"].astype(int)
+            )
+            k_offset = k_idxs - idxs
+
+            # Update batch fields with capped goal and new midpoint.
+            batch["value_offsets"] = j_offset.astype(np.float32)
+            batch["value_midpoint_offsets"] = k_offset.astype(np.float32)
+            batch["value_midpoint_observations"] = self.get_observations(k_idxs)
+            batch["value_goal_observations"] = self.get_observations(j_idxs)
+            if "oracle_reps" in self.dataset:
+                batch["value_goals"] = self.dataset["oracle_reps"][j_idxs]
+                batch["value_midpoint_goals"] = self.dataset["oracle_reps"][k_idxs]
+            else:
+                batch["value_goals"] = self.get_observations(j_idxs)
+                batch["value_midpoint_goals"] = self.get_observations(k_idxs)
+
+            prev_max = float(d_max) / 2.0
+        else:
+            j_idxs = idxs + batch["value_offsets"].astype(int)
+            k_idxs = idxs + batch["value_midpoint_offsets"].astype(int)
+            prev_max = float("inf")
+
+        # n-step chunk from s_i.
+        chunk_idxs = np.minimum(idxs[:, None] + chunk_offsets, final_state_idxs[:, None])
+        batch["chunk_actions"] = self.dataset["actions"][chunk_idxs].reshape(batch_size, -1)
+
+        # n-step chunk from s_k.
+        mid_chunk_idxs = np.minimum(k_idxs[:, None] + chunk_offsets, final_state_idxs[:, None])
+        batch["midpoint_chunk_actions"] = self.dataset["actions"][mid_chunk_idxs].reshape(batch_size, -1)
+
+        # Sub-midpoints for recursive curriculum splitting:
+        #   p = (i+k)//2  —  between i and k (first factor split point)
+        #   q = (k+j)//2  —  between k and j (second factor split point)
+        p_idxs = (idxs + k_idxs) // 2
+        q_idxs = (k_idxs + j_idxs) // 2
+
+        p_chunk_idxs = np.minimum(p_idxs[:, None] + chunk_offsets, final_state_idxs[:, None])
+        batch["left_midpoint_chunk_actions"] = self.dataset["actions"][p_chunk_idxs].reshape(batch_size, -1)
+        batch["left_midpoint_observations"] = self.get_observations(p_idxs)
+
+        q_chunk_idxs = np.minimum(q_idxs[:, None] + chunk_offsets, final_state_idxs[:, None])
+        batch["right_midpoint_chunk_actions"] = self.dataset["actions"][q_chunk_idxs].reshape(batch_size, -1)
+        batch["right_midpoint_observations"] = self.get_observations(q_idxs)
+
+        if "oracle_reps" in self.dataset:
+            batch["left_midpoint_goals"] = self.dataset["oracle_reps"][p_idxs]
+            batch["right_midpoint_goals"] = self.dataset["oracle_reps"][q_idxs]
+        else:
+            batch["left_midpoint_goals"] = self.get_observations(p_idxs)
+            batch["right_midpoint_goals"] = self.get_observations(q_idxs)
+
+        batch["left_midpoint_offsets"] = (p_idxs - idxs).astype(np.float32)
+        batch["right_midpoint_offsets"] = (q_idxs - k_idxs).astype(np.float32)
+        batch["phase_prev_max"] = np.full(batch_size, prev_max, dtype=np.float32)
+
+        next_chunk_idxs = np.minimum(idxs + n, final_state_idxs)
+        batch["next_chunk_observations"] = self.get_observations(next_chunk_idxs)
+        batch["chunk_valids"] = (idxs[:, None] + chunk_offsets < final_state_idxs[:, None])
+        batch["next_observations"] = self.get_observations(np.minimum(idxs + 1, final_state_idxs))
+
+        # Separate goal sampling for Bellman/value losses.
+        # Allows curgoal + randomgoal signals while keeping value_* fields
+        # purely on-trajectory for the transitive critic.
+        bc = self.config["dataset"]
+        bellman_goal_idxs = self.sample_goals(
+            idxs,
+            bc.get("bellman_p_curgoal", 0.2),
+            bc.get("bellman_p_trajgoal", 0.5),
+            bc.get("bellman_p_randomgoal", 0.3),
+            bc.get("bellman_geom_sample", True),
+        )
+        bellman_is_on_traj = (bellman_goal_idxs > idxs) & (bellman_goal_idxs <= final_state_idxs)
+        batch["bellman_is_on_traj"] = bellman_is_on_traj.astype(np.float32)
+        batch["bellman_is_curgoal"] = (bellman_goal_idxs == idxs).astype(np.float32)
+        batch["bellman_value_offsets"] = np.maximum(bellman_goal_idxs - idxs, 0).astype(np.float32)
+        batch["bellman_goal_observations"] = self.get_observations(bellman_goal_idxs)
+        if "oracle_reps" in self.dataset:
+            batch["bellman_goals"] = self.dataset["oracle_reps"][bellman_goal_idxs]
+        else:
+            batch["bellman_goals"] = self.get_observations(bellman_goal_idxs)
+
+        # ── Uniform loss batch (obstacle / OOD correction) ───────────────────
+        # Only emitted when use_uniform_loss=True in agent config.
+        # Goals sampled with j >= i+n so k=i+n is always a valid midpoint (k <= j).
+        if self.config.get("use_uniform_loss", False):
+            u_idxs = self.dataset.get_random_idxs(batch_size)
+            u_final_idxs = self.terminal_locs[np.searchsorted(self.terminal_locs, u_idxs)]
+
+            u_start = np.minimum(u_idxs + n, u_final_idxs)
+            distances = np.random.rand(batch_size)
+            u_traj_goal_idxs = np.round(
+                u_start * distances + u_final_idxs * (1 - distances)
+            ).astype(int)
+            u_random_goal_idxs = self.dataset.get_random_idxs(batch_size)
+            p_traj = bc["actor_p_trajgoal"] / max(1.0 - bc.get("actor_p_curgoal", 0.0), 1e-8)
+            u_goal_idxs = np.where(
+                np.random.rand(batch_size) < p_traj,
+                u_traj_goal_idxs,
+                u_random_goal_idxs,
+            )
+
+            u_k_idxs = np.minimum(u_idxs + n, u_final_idxs)
+
+            batch["uniform_observations"] = self.get_observations(u_idxs)
+            batch["uniform_goal_observations"] = self.get_observations(u_goal_idxs)
+            batch["uniform_midpoint_observations"] = self.get_observations(u_k_idxs)
+            if "oracle_reps" in self.dataset:
+                batch["uniform_goals"] = self.dataset["oracle_reps"][u_goal_idxs]
+                batch["uniform_midpoint_goals"] = self.dataset["oracle_reps"][u_k_idxs]
+
+            u_act_idxs = np.minimum(u_idxs[:, None] + chunk_offsets, u_final_idxs[:, None])
+            batch["uniform_chunk_actions"] = self.dataset["actions"][u_act_idxs].reshape(batch_size, -1)
+            u_mid_act_idxs = np.minimum(u_k_idxs[:, None] + chunk_offsets, u_final_idxs[:, None])
+            batch["uniform_midpoint_chunk_actions"] = self.dataset["actions"][u_mid_act_idxs].reshape(batch_size, -1)
+
+            batch["uniform_midpoint_offsets"] = np.full(batch_size, n, dtype=np.float32)
+            batch["uniform_offsets"] = (u_goal_idxs - u_idxs).astype(np.float32)
+
+        self._maybe_augment_images(batch, evaluation=evaluation)
+        return batch

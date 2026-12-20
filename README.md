@@ -78,6 +78,7 @@ sweep over the specified seeds and aggregate as described after the table.
 |---|---|---|
 | **Table 1** — 5 hardest long-horizon tasks | `scripts/train_ogbench_longhorizon.sh <task> <seed> <method>` | `dcrl`, `td_n`, `td`, `trl`, `iql` |
 | **Fig 7 (left)** — standard state OGBench | `scripts/train_ogbench.sh <env> <seed> <method>` | `dcrl`, `td_n`, `trl` |
+| **Table 16** — pixel OGBench | `scripts/train_ogbench_pixel.sh` and `scripts/eval_ogbench_pixel.sh` | `dcrl`, `trl`, `gcfbc` (proposal actor) |
 | **Fig 8** — CALVIN state / pixel | `scripts/train_calvin_state.sh <seed> <method>` / `train_calvin_pixel.sh` | state: `dcrl`,`td_n`,`trl`; pixel: `dcrl`,`td_n` |
 | **Fig 9 (right)** — error accumulation | `didactic/run_error_accumulation.sh` | `td`, `trl`, `dcrl` (built in) |
 
@@ -176,6 +177,41 @@ primarily use `frs` (see `scripts/train_ogbench_longhorizon.sh`); CALVIN uses
 Standard state-based tasks with oracle goal representations
 (`--agent.use_oracle_rep_goals=True`). `scripts/train_ogbench.sh` covers the 10
 tasks in the paper with their tuned `rpg.alpha` and discount.
+
+### Pixel-based OGBench (Table 16)
+
+Train the DCRL or TRL critic and a separate goal-conditioned flow BC (GCFBC)
+actor for each environment and seed. At evaluation, GCFBC proposes eight
+actions and the critic selects the highest-scoring one.
+
+```bash
+export WANDB_MODE=disabled  # Optional. Local checkpoints are still saved.
+for method in dcrl trl gcfbc; do
+  bash scripts/train_ogbench_pixel.sh visual-cube-single 1 "$method"
+done
+bash scripts/eval_ogbench_pixel.sh visual-cube-single 1 dcrl
+bash scripts/eval_ogbench_pixel.sh visual-cube-single 1 trl
+```
+
+Run seed indices 1–4. The evaluation launcher selects the checkpoints and
+pairs each critic with the GCFBC checkpoint at the same seed and step. The
+evaluator reports task success rates from 50 episodes per task. For the TRL
+column, take the mean and population standard deviation of the pooled N=8
+results.
+
+The training launcher lists the settings for all ten environments. The saved
+pixel critic runs train with `min(Q1, Q2)` and discount 0.99, except for
+visual-antmaze-giant, which uses 0.995. TRL uses `chunk_size=1`, `lam=0`, and
+uniform future value goals from the same trajectory. DCRL uses a 25-step
+propagation horizon and 64 slots.
+
+**TRL evaluation.** The archived evaluator used `mean(Q1, Q2)` to rank the
+GCFBC proposals. The `min` in the training run names refers to the target
+reduction used in training. The launcher preserves the historical candidate
+sweep before N=8 because the earlier counts consume evaluation RNG draws.
+
+For a custom checkpoint sweep, call `eval_rerank_pixel.py` directly with
+`--restore_epochs`, `--num_samples`, and an optional `--ensemble_op`.
 
 ### CALVIN (state, 500k steps / pixel, 200k steps)
 

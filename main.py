@@ -21,7 +21,7 @@ from ml_collections import config_flags
 
 from agents import agents
 from envs.env_utils import make_env_and_datasets
-from utils.datasets import ConquerTRLDataset, Dataset, GCDataset
+from utils.datasets import ConquerTRLDataset, Dataset, GCDataset, NStepTRLDataset
 from utils.evaluation import evaluate
 from utils.flax_utils import restore_actor_only, restore_agent, save_agent
 from utils.log_utils import (
@@ -202,10 +202,11 @@ def main(_):
     if FLAGS.run_name_suffix is not None:
         exp_name += FLAGS.run_name_suffix
 
-    setup_wandb(project="mrl", group=FLAGS.run_group, name=exp_name)
+    project = "mrl"
+    setup_wandb(project=project, group=FLAGS.run_group, name=exp_name, mode=os.environ.get("WANDB_MODE", "online"))
 
     FLAGS.save_dir = os.path.join(
-        FLAGS.save_dir, wandb.run.project, FLAGS.run_group, exp_name
+        FLAGS.save_dir, project, FLAGS.run_group, exp_name
     )
     os.makedirs(FLAGS.save_dir, exist_ok=True)
     flag_dict = get_flag_dict()
@@ -235,6 +236,7 @@ def main(_):
     dataset_class_dict = {
         "GCDataset": GCDataset,
         "ConquerTRLDataset": ConquerTRLDataset,
+        "NStepTRLDataset": NStepTRLDataset,
     }
     dataset_class = dataset_class_dict[config["dataset"]["dataset_class"]]
     train_dataset = dataset_class(Dataset.create(**train_dataset), config)
